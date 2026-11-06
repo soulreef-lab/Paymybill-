@@ -1,0 +1,28 @@
+{
+  "name": "paymybill",
+  "version": "0.1.0",
+  "description": "Carica bollette e debiti che non riesci a pagare: i benefattori li pagano per te.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server.js",
+    "seed": "node --disable-warning=ExperimentalWarning seed.js",
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rifuggiomarco-sketch/Paymybill-.git"
+  },
+  "bugs": {
+    "url": "https://github.com/rifuggiomarco-sketch/Paymybill-/issues"
+  },
+  "homepage": "https://github.com/rifuggiomarco-sketch/Paymybill-#readme",
+  "dependencies": {
+    "express": "^4.22.3",
+    "multer": "^2.5.0"
+  },
+  "private": true,
+  "engines": {
+    "node": ">=22.5"
+  },
+  "license": "UNLICENSED"
+}
