@@ -40,6 +40,10 @@ Variabili d'ambiente: `PORT` (default 3000), `DATA_DIR` (default `./data`, conti
 
 Gli account verificatore non si possono creare dalla registrazione pubblica: vanno inseriti direttamente nel database (vedi `seed.js`).
 
+## Demo senza server
+
+`npm run build:demo` crea `demo/paymybill-demo.html`: un unico file che contiene tutta l'interfaccia e un'API simulata nel browser (`demo/mock-api.js`). Una barra in alto permette di passare in un clic da un account all'altro (richiedente, benefattore, verificatore). I dati restano solo nel browser di chi la apre.
+
 ## Test
 
 ```bash

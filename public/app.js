@@ -7,6 +7,11 @@
 
   const state = { user: null, categories: {} };
 
+  // Demo mode (demo/build.js): the API is simulated in the page and routing stays in memory.
+  const DEMO = window.PMB_DEMO || null;
+  let demoHash = '#/';
+  const currentHash = () => (DEMO ? demoHash : location.hash);
+
   // ---------- helpers ----------
 
   const esc = (value) =>
@@ -36,7 +41,19 @@
   };
   const ROLE = { requester: 'Chiedo aiuto', donor: 'Benefattore', admin: 'Verificatore' };
 
+  // Incremented on every navigation, so a slow page load can't overwrite a newer page.
+  let routeSeq = 0;
+  const STALE = Symbol('stale');
+
   async function api(path, { method = 'GET', body, form } = {}) {
+    const startSeq = routeSeq;
+    const data = await rawApi(path, { method, body, form });
+    if (method === 'GET' && startSeq !== routeSeq) throw STALE;
+    return data;
+  }
+
+  async function rawApi(path, { method, body, form }) {
+    if (DEMO) return DEMO.api(path, { method, body, form });
     const opts = { method, headers: {}, credentials: 'same-origin' };
     if (form) opts.body = form;
     else if (body !== undefined) {
@@ -57,7 +74,9 @@
     toastTimer = setTimeout(() => toastEl.classList.remove('show'), 3200);
   }
 
-  const go = (hash) => { location.hash = hash; };
+  const go = (hash) => {
+    if (DEMO) { demoHash = hash; route(); } else location.hash = hash;
+  };
 
   function render(html) {
     view.innerHTML = html;
@@ -86,6 +105,23 @@
     return '';
   }
 
+  function docLink(r, label, cls = '') {
+    if (DEMO) return `<span class="${cls}" title="Nella demo i file non vengono salvati">${label}</span>`;
+    return `<a class="${cls}" href="/api/requests/${r.id}/document" target="_blank" rel="noopener">${label}</a>`;
+  }
+
+  /** Two-step button: the first click asks for confirmation, the second runs fn. */
+  function confirmButton(btn, question, fn) {
+    const original = btn.innerHTML;
+    let armed = false;
+    btn.onclick = () => {
+      if (armed) { btn.disabled = true; return fn(); }
+      armed = true;
+      btn.textContent = question;
+      setTimeout(() => { armed = false; btn.innerHTML = original; }, 5000);
+    };
+  }
+
   function requestCard(r) {
     return `
       <a class="card req-card" href="#/r/${r.id}">
@@ -105,7 +141,7 @@
 
   function renderNav() {
     const u = state.user;
-    const route = location.hash.split('?')[0] || '#/';
+    const route = currentHash().split('?')[0] || '#/';
     const link = (href, label) => `<a href="${href}" class="${route === href ? 'active' : ''}">${label}</a>`;
     const items = [link('#/', 'Richieste'), link('#/benefattori', 'Benefattori')];
     if (!u) {
@@ -202,7 +238,7 @@
     };
     form.onchange = apply;
     form.onsubmit = (e) => { e.preventDefault(); apply(); };
-    if (location.hash === '#richieste' || params.toString()) {
+    if (currentHash() === '#richieste' || params.toString()) {
       document.getElementById('richieste').scrollIntoView({ block: 'start' });
     }
   }
@@ -286,7 +322,7 @@
             ${showPrivate ? `
               <dt>IBAN creditore</dt><dd><code>${esc(r.creditor_iban)}</code></dd>
               <dt>Causale</dt><dd>${esc(r.payment_ref) || '—'}</dd>
-              <dt>Documento</dt><dd><a href="/api/requests/${r.id}/document" target="_blank" rel="noopener">${esc(r.document_name)}</a></dd>` : ''}
+              <dt>Documento</dt><dd>${docLink(r, esc(r.document_name))}</dd>` : ''}
           </dl>
           ${showPrivate ? '<p class="small muted">IBAN, causale e documento sono visibili solo a te e ai verificatori.</p>' : ''}
           ${r.is_mine && r.raised_cents === 0 ? '<button class="btn secondary" data-admin="delete">Ritira la richiesta</button>' : ''}
@@ -311,17 +347,15 @@
       try {
         const res = await api(`/requests/${r.id}/pledges`, { method: 'POST', body });
         toast(res.fully_funded ? '🎉 Spesa completamente saldata! Grazie!' : `Grazie! Hai contribuito con ${eur(res.pledged_cents)}.`);
-        detailView(id);
+        detailView(id).catch(() => {});
       } catch (err) { if (box) errorBox(box, err); else toast(err.message); }
     };
 
     const coverAll = document.getElementById('cover-all');
-    if (coverAll) coverAll.onclick = () => {
+    if (coverAll) confirmButton(coverAll, `Conferma: paga ${eur(remaining)} a ${r.creditor_name}`, () => {
       const form = document.getElementById('pledge-form');
-      if (confirm(`Confermi di pagare ${eur(remaining)} a ${r.creditor_name} per conto di ${r.requester_name}?`)) {
-        donate({ cover_all: true, message: form.message.value, anonymous: form.anonymous.checked });
-      }
-    };
+      donate({ cover_all: true, message: form.message.value, anonymous: form.anonymous.checked });
+    });
     const pledgeForm = document.getElementById('pledge-form');
     if (pledgeForm) {
       pledgeForm.querySelectorAll('[data-amount]').forEach((b) => { b.onclick = () => { pledgeForm.amount.value = b.dataset.amount.replace('.', ','); }; });
@@ -332,20 +366,21 @@
     }
 
     view.querySelectorAll('[data-admin]').forEach((btn) => {
-      btn.onclick = async () => {
+      const run = async () => {
         const action = btn.dataset.admin;
         try {
           if (action === 'delete') {
-            if (!confirm('Eliminare definitivamente questa richiesta?')) return;
             await api(`/requests/${r.id}`, { method: 'DELETE' });
             toast('Richiesta eliminata.');
             return go(isAdmin ? '#/admin' : '#/dashboard');
           }
           await api(`/admin/requests/${r.id}/${action}`, { method: 'POST' });
           toast(action === 'approve' ? 'Richiesta pubblicata.' : 'Segnata come pagata.');
-          detailView(id);
-        } catch (err) { toast(err.message); }
+          detailView(id).catch(() => {});
+        } catch (err) { toast(err.message); btn.disabled = false; }
       };
+      if (btn.dataset.admin === 'delete') confirmButton(btn, 'Clicca di nuovo per eliminare', run);
+      else btn.onclick = run;
     });
     const rejectForm = document.getElementById('reject-form');
     if (rejectForm) rejectForm.onsubmit = async (e) => {
@@ -353,7 +388,7 @@
       try {
         await api(`/admin/requests/${r.id}/reject`, { method: 'POST', body: { reason: rejectForm.reason.value } });
         toast('Richiesta respinta.');
-        detailView(id);
+        detailView(id).catch(() => {});
       } catch (err) { toast(err.message); }
     };
   }
@@ -498,7 +533,7 @@
             <td><a href="#/r/${r.id}">${esc(r.title)}</a><div class="small muted">${esc(r.requester_name)} · ${esc(r.category_label)} · ${date(r.created_at)}</div></td>
             <td>${esc(r.creditor_name)}<div class="small muted"><code>${esc(r.creditor_iban)}</code>${r.payment_ref ? `<br>${esc(r.payment_ref)}` : ''}</div></td>
             <td class="num">${eur(r.amount_cents)}</td>
-            <td><a class="btn secondary" href="/api/requests/${r.id}/document" target="_blank" rel="noopener">Documento</a></td>
+            <td>${docLink(r, 'Documento', 'btn secondary')}</td>
           </tr>`).join('')}</tbody>
         </table></div>` : '<div class="card empty">Niente da fare qui. 🎉</div>'}
     `);
@@ -524,9 +559,10 @@
   // ---------- router ----------
 
   async function route() {
-    const raw = location.hash.slice(1) || '/';
+    const raw = currentHash().slice(1) || '/';
     const [path, query = ''] = raw.split('?');
     const params = new URLSearchParams(query);
+    routeSeq++;
     renderNav();
     try {
       let m;
@@ -540,6 +576,7 @@
       else if (path === '/benefattori') await leaderboardView();
       else render('<div class="card empty">Pagina non trovata. <a href="#/">Torna alla home</a></div>');
     } catch (err) {
+      if (err === STALE) return;
       if (err.status === 401) return go('#/accedi');
       render(`<div class="card empty">${esc(err.message)}<br><br><a href="#/">Torna alla home</a></div>`);
     }
@@ -547,7 +584,21 @@
     if (!keepScroll) window.scrollTo(0, 0);
   }
 
-  window.addEventListener('hashchange', route);
+  if (DEMO) {
+    document.addEventListener('click', (e) => {
+      const a = e.target.closest('a[href^="#"]');
+      if (!a) return;
+      e.preventDefault();
+      go(a.getAttribute('href'));
+    });
+    DEMO.onSessionChange = (user) => {
+      state.user = user;
+      toast(user ? `Ciao ${user.name}! Ora sei: ${ROLE[user.role]}.` : 'Stai navigando come ospite.');
+      go(user?.role === 'admin' ? '#/admin' : user?.role === 'requester' ? '#/dashboard' : '#/');
+    };
+  } else {
+    window.addEventListener('hashchange', route);
+  }
 
   (async () => {
     try {
