@@ -7,6 +7,7 @@ const express = require('express');
 const multer = require('multer');
 
 const { transaction } = require('./db');
+const { foundationInfo } = require('./foundation');
 const {
   hashPassword,
   verifyPassword,
@@ -33,7 +34,9 @@ const ALLOWED_MIME = {
   'image/jpeg': '.jpg',
   'image/webp': '.webp',
 };
-const MAX_AMOUNT_CENTS = 100_000_00; // 100.000 € per richiesta
+const MAX_AMOUNT_CENTS = 100_000_00; // 100.000 € per richiesta / donazione
+const MAX_TIP_CENTS = 10_000_00;
+const METHODS = { card: 'Carta di pagamento', transfer: 'Bonifico bancario' };
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -62,6 +65,16 @@ function normalizeIban(value) {
   return remainder === 1 ? iban : null;
 }
 
+/** Italian codice fiscale (16 chars, person) or 11-digit code (company). '' allowed. */
+function normalizeTaxCode(value) {
+  const code = String(value || '').replace(/\s+/g, '').toUpperCase();
+  if (!code) return '';
+  if (/^[A-Z]{6}[0-9LMNPQRSTUV]{2}[A-Z][0-9LMNPQRSTUV]{2}[A-Z][0-9LMNPQRSTUV]{3}[A-Z]$/.test(code) || /^\d{11}$/.test(code)) {
+    return code;
+  }
+  return null;
+}
+
 function text(value, { field, min = 0, max = 2000 }) {
   const str = String(value ?? '').trim();
   if (str.length < min) throw new HttpError(400, `Il campo "${field}" è obbligatorio${min > 1 ? ` (almeno ${min} caratteri)` : ''}.`);
@@ -73,7 +86,9 @@ function bool(value) {
   return value === true || value === 'true' || value === '1' || value === 'on' || value === 1;
 }
 
-function createApp({ db, uploadDir, secureCookies = false }) {
+const receiptNumber = (p) => `${p.created_at.slice(0, 4)}-${String(p.id).padStart(6, '0')}`;
+
+function createApp({ db, uploadDir, secureCookies = false, foundation = foundationInfo() }) {
   fs.mkdirSync(uploadDir, { recursive: true });
 
   const app = express();
@@ -100,13 +115,24 @@ function createApp({ db, uploadDir, secureCookies = false }) {
 
   // ---------- query helpers ----------
 
-  const raisedSql = '(SELECT COALESCE(SUM(p.amount_cents), 0) FROM pledges p WHERE p.request_id = r.id)';
+  const raisedSql = `(
+    (SELECT COALESCE(SUM(p.amount_cents), 0) FROM pledges p WHERE p.request_id = r.id) +
+    (SELECT COALESCE(SUM(a.amount_cents), 0) FROM fund_allocations a WHERE a.request_id = r.id)
+  )`;
+  const fundSql = '(SELECT COALESCE(SUM(a.amount_cents), 0) FROM fund_allocations a WHERE a.request_id = r.id)';
   const donorsSql = '(SELECT COUNT(DISTINCT p.donor_id) FROM pledges p WHERE p.request_id = r.id)';
   const baseSelect = `
-    SELECT r.*, u.name AS owner_name, ${raisedSql} AS raised_cents, ${donorsSql} AS donors_count
+    SELECT r.*, u.name AS owner_name, ${raisedSql} AS raised_cents, ${fundSql} AS fund_cents, ${donorsSql} AS donors_count
     FROM requests r JOIN users u ON u.id = r.user_id
   `;
   const getRequestRow = db.prepare(`${baseSelect} WHERE r.id = ?`);
+
+  function fundBalance() {
+    return db.prepare(`
+      SELECT (SELECT COALESCE(SUM(amount_cents), 0) FROM pledges WHERE request_id IS NULL) -
+             (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_allocations) AS balance
+    `).get().balance;
+  }
 
   /** Shapes a request row for the given viewer, hiding private fields. */
   function present(row, viewer) {
@@ -120,6 +146,7 @@ function createApp({ db, uploadDir, secureCookies = false }) {
       description: row.description,
       amount_cents: row.amount_cents,
       raised_cents: row.raised_cents,
+      fund_cents: row.fund_cents,
       remaining_cents: Math.max(0, row.amount_cents - row.raised_cents),
       donors_count: row.donors_count,
       creditor_name: row.creditor_name,
@@ -136,6 +163,7 @@ function createApp({ db, uploadDir, secureCookies = false }) {
     if (isOwner || isAdmin) {
       out.creditor_iban = row.creditor_iban;
       out.payment_ref = row.payment_ref;
+      out.isee = row.isee;
       out.reject_reason = row.reject_reason;
       out.document_name = row.document_name;
     }
@@ -152,6 +180,8 @@ function createApp({ db, uploadDir, secureCookies = false }) {
     return row;
   }
 
+  const userFields = (u) => ({ id: u.id, name: u.name, email: u.email, role: u.role, bio: u.bio, tax_code: u.tax_code });
+
   const wrap = (fn) => (req, res, next) => {
     try {
       const out = fn(req, res);
@@ -161,9 +191,37 @@ function createApp({ db, uploadDir, secureCookies = false }) {
     }
   };
 
+  /** Shared validation for a donation to the Foundation (request or general fund). */
+  function donationInput(body) {
+    const method = body.method || 'card';
+    if (!METHODS[method]) throw new HttpError(400, 'Metodo di pagamento non valido.');
+    let tip = 0;
+    if (body.tip !== undefined && body.tip !== '' && body.tip !== null && String(body.tip) !== '0') {
+      tip = parseEuros(body.tip);
+      if (!tip || tip > MAX_TIP_CENTS) throw new HttpError(400, 'Contributo alla piattaforma non valido.');
+    }
+    return {
+      method,
+      tip,
+      message: text(body.message, { field: 'Messaggio', max: 300 }),
+      anonymous: bool(body.anonymous) ? 1 : 0,
+    };
+  }
+
+  const insertPledge = db.prepare(`
+    INSERT INTO pledges (request_id, donor_id, amount_cents, method, message, anonymous, no_relation, donor_name, donor_tax_code)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const insertTip = db.prepare('INSERT INTO tips (user_id, pledge_id, amount_cents, message) VALUES (?, ?, ?, ?)');
+  const getPledge = db.prepare('SELECT * FROM pledges WHERE id = ?');
+
+  function donorTaxCode(userId) {
+    return db.prepare('SELECT tax_code FROM users WHERE id = ?').get(userId).tax_code;
+  }
+
   const router = express.Router();
 
-  // ---------- auth ----------
+  // ---------- auth & profile ----------
 
   router.post('/auth/register', wrap((req, res) => {
     const name = text(req.body.name, { field: 'Nome', min: 2, max: 80 });
@@ -174,17 +232,19 @@ function createApp({ db, uploadDir, secureCookies = false }) {
     if (password.length < 8) throw new HttpError(400, 'La password deve avere almeno 8 caratteri.');
     if (!['requester', 'donor'].includes(role)) throw new HttpError(400, 'Scegli se vuoi chiedere aiuto o aiutare.');
     const bio = text(req.body.bio, { field: 'Bio', max: 500 });
+    const taxCode = normalizeTaxCode(req.body.tax_code);
+    if (taxCode === null) throw new HttpError(400, 'Codice fiscale non valido.');
 
     if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(email)) {
       throw new HttpError(409, 'Esiste già un account con questa email.');
     }
     const { lastInsertRowid } = db
-      .prepare('INSERT INTO users (name, email, password_hash, role, bio) VALUES (?, ?, ?, ?, ?)')
-      .run(name, email, hashPassword(password), role, bio);
+      .prepare('INSERT INTO users (name, email, password_hash, role, bio, tax_code) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(name, email, hashPassword(password), role, bio, taxCode);
     const token = createSession(db, lastInsertRowid);
     res.set('Set-Cookie', sessionCookie(token, { secure: secureCookies }));
     res.status(201);
-    return { user: { id: Number(lastInsertRowid), name, email, role, bio } };
+    return { user: { id: Number(lastInsertRowid), name, email, role, bio, tax_code: taxCode } };
   }));
 
   router.post('/auth/login', wrap((req, res) => {
@@ -195,7 +255,7 @@ function createApp({ db, uploadDir, secureCookies = false }) {
     }
     const token = createSession(db, user.id);
     res.set('Set-Cookie', sessionCookie(token, { secure: secureCookies }));
-    return { user: { id: user.id, name: user.name, email: user.email, role: user.role, bio: user.bio } };
+    return { user: userFields(user) };
   }));
 
   router.post('/auth/logout', wrap((req, res) => {
@@ -204,11 +264,23 @@ function createApp({ db, uploadDir, secureCookies = false }) {
     return { ok: true };
   }));
 
-  router.get('/me', wrap((req) => ({ user: req.user })));
+  router.get('/me', wrap((req) => ({ user: req.user ? userFields(req.user) : null })));
+
+  router.patch('/me', requireAuth(), wrap((req) => {
+    const name = req.body.name === undefined ? req.user.name : text(req.body.name, { field: 'Nome', min: 2, max: 80 });
+    const bio = req.body.bio === undefined ? req.user.bio : text(req.body.bio, { field: 'Bio', max: 500 });
+    let taxCode = req.user.tax_code;
+    if (req.body.tax_code !== undefined) {
+      taxCode = normalizeTaxCode(req.body.tax_code);
+      if (taxCode === null) throw new HttpError(400, 'Codice fiscale non valido: usa 16 caratteri (persona) o 11 cifre (azienda).');
+    }
+    db.prepare('UPDATE users SET name = ?, bio = ?, tax_code = ? WHERE id = ?').run(name, bio, taxCode, req.user.id);
+    return { user: { ...userFields(req.user), name, bio, tax_code: taxCode } };
+  }));
 
   // ---------- public ----------
 
-  router.get('/meta', wrap(() => ({ categories: CATEGORIES })));
+  router.get('/meta', wrap(() => ({ categories: CATEGORIES, methods: METHODS, foundation })));
 
   router.get('/stats', wrap(() => {
     const s = db.prepare(`
@@ -218,7 +290,7 @@ function createApp({ db, uploadDir, secureCookies = false }) {
         (SELECT COUNT(*) FROM requests WHERE status = 'open')                    AS bills_open,
         (SELECT COUNT(DISTINCT donor_id) FROM pledges)                           AS donors
     `).get();
-    return s;
+    return { ...s, fund_balance_cents: fundBalance() };
   }));
 
   router.get('/requests', wrap((req) => {
@@ -271,12 +343,37 @@ function createApp({ db, uploadDir, secureCookies = false }) {
     const rows = db.prepare(`
       SELECT u.id, u.name, u.bio,
              SUM(p.amount_cents) AS total_cents,
-             COUNT(DISTINCT p.request_id) AS bills_helped
+             COUNT(DISTINCT p.request_id) AS bills_helped,
+             SUM(CASE WHEN p.request_id IS NULL THEN p.amount_cents ELSE 0 END) AS fund_cents
       FROM pledges p JOIN users u ON u.id = p.donor_id
       WHERE p.anonymous = 0
       GROUP BY u.id ORDER BY total_cents DESC LIMIT 20
     `).all();
     return { donors: rows };
+  }));
+
+  router.get('/fund', wrap(() => {
+    const totals = db.prepare(`
+      SELECT (SELECT COALESCE(SUM(amount_cents), 0) FROM pledges WHERE request_id IS NULL) AS donated_cents,
+             (SELECT COUNT(DISTINCT donor_id) FROM pledges WHERE request_id IS NULL)       AS donors,
+             (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_allocations)                 AS allocated_cents
+    `).get();
+    const allocations = db.prepare(`
+      SELECT a.id, a.amount_cents, a.created_at, r.id AS request_id, r.title, r.category
+      FROM fund_allocations a JOIN requests r ON r.id = a.request_id
+      ORDER BY a.id DESC LIMIT 20
+    `).all().map((a) => ({ ...a, category_label: CATEGORIES[a.category] }));
+    return { ...totals, balance_cents: totals.donated_cents - totals.allocated_cents, allocations };
+  }));
+
+  // Voluntary contribution to the platform (any visitor; not tax-deductible).
+  router.post('/tips', wrap((req, res) => {
+    const amount = parseEuros(req.body.amount);
+    if (!amount || amount > MAX_TIP_CENTS) throw new HttpError(400, 'Importo non valido (massimo 10.000 €).');
+    const message = text(req.body.message, { field: 'Messaggio', max: 300 });
+    insertTip.run(req.user?.id ?? null, null, amount, message);
+    res.status(201);
+    return { tip_cents: amount };
   }));
 
   // ---------- requester ----------
@@ -297,6 +394,12 @@ function createApp({ db, uploadDir, secureCookies = false }) {
         if (amount > MAX_AMOUNT_CENTS) throw new HttpError(400, 'L\'importo massimo per richiesta è 100.000 €.');
         const iban = normalizeIban(b.creditor_iban);
         if (!iban) throw new HttpError(400, 'IBAN del creditore non valido.');
+        let isee = '';
+        if (b.isee) {
+          const cents = parseEuros(b.isee);
+          if (!cents) throw new HttpError(400, 'Valore ISEE non valido.');
+          isee = (cents / 100).toFixed(2);
+        }
         let dueDate = null;
         if (b.due_date) {
           if (!/^\d{4}-\d{2}-\d{2}$/.test(b.due_date) || Number.isNaN(Date.parse(b.due_date))) {
@@ -308,12 +411,12 @@ function createApp({ db, uploadDir, secureCookies = false }) {
 
         const { lastInsertRowid } = db.prepare(`
           INSERT INTO requests (user_id, title, category, description, amount_cents, creditor_name,
-                                creditor_iban, payment_ref, due_date, anonymous,
+                                creditor_iban, payment_ref, isee, due_date, anonymous,
                                 document_file, document_name, document_mime)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           req.user.id, title, b.category, description, amount, creditorName,
-          iban, paymentRef, dueDate, bool(b.anonymous) ? 1 : 0,
+          iban, paymentRef, isee, dueDate, bool(b.anonymous) ? 1 : 0,
           req.file.filename, path.basename(req.file.originalname).slice(0, 200), req.file.mimetype,
         );
         res.status(201).json({ request: present(getRequestRow.get(lastInsertRowid), req.user) });
@@ -357,8 +460,10 @@ function createApp({ db, uploadDir, secureCookies = false }) {
   // ---------- donor ----------
 
   router.post('/requests/:id/pledges', requireAuth('donor'), wrap((req, res) => {
-    const message = text(req.body.message, { field: 'Messaggio', max: 300 });
-    const anonymous = bool(req.body.anonymous) ? 1 : 0;
+    const input = donationInput(req.body);
+    if (!bool(req.body.no_relation)) {
+      throw new HttpError(400, 'Per donare a una richiesta specifica devi dichiarare di non avere legami di parentela o d\'affari con chi la riceve.');
+    }
 
     const result = transaction(db, () => {
       const row = loadRequest(req.params.id, req.user);
@@ -369,32 +474,93 @@ function createApp({ db, uploadDir, secureCookies = false }) {
       if (amount > remaining) {
         throw new HttpError(400, `Mancano solo ${(remaining / 100).toFixed(2).replace('.', ',')} € per saldare questa spesa.`);
       }
-      db.prepare('INSERT INTO pledges (request_id, donor_id, amount_cents, message, anonymous) VALUES (?, ?, ?, ?, ?)')
-        .run(row.id, req.user.id, amount, message, anonymous);
+      const { lastInsertRowid } = insertPledge.run(
+        row.id, req.user.id, amount, input.method, input.message, input.anonymous, 1, req.user.name, donorTaxCode(req.user.id),
+      );
+      if (input.tip) insertTip.run(req.user.id, lastInsertRowid, input.tip, '');
       if (amount === remaining) db.prepare("UPDATE requests SET status = 'funded' WHERE id = ?").run(row.id);
-      return { amount, fullyFunded: amount === remaining, id: row.id };
+      return { amount, fullyFunded: amount === remaining, id: row.id, pledgeId: Number(lastInsertRowid) };
     });
 
     res.status(201);
     return {
+      pledge_id: result.pledgeId,
       pledged_cents: result.amount,
+      tip_cents: input.tip,
       fully_funded: result.fullyFunded,
       request: present(getRequestRow.get(result.id), req.user),
     };
   }));
 
+  router.post('/fund/donations', requireAuth('donor'), wrap((req, res) => {
+    const input = donationInput(req.body);
+    const amount = parseEuros(req.body.amount);
+    if (!amount || amount > MAX_AMOUNT_CENTS) throw new HttpError(400, 'Importo non valido.');
+    const pledgeId = transaction(db, () => {
+      const { lastInsertRowid } = insertPledge.run(
+        null, req.user.id, amount, input.method, input.message, input.anonymous, 0, req.user.name, donorTaxCode(req.user.id),
+      );
+      if (input.tip) insertTip.run(req.user.id, lastInsertRowid, input.tip, '');
+      return Number(lastInsertRowid);
+    });
+    res.status(201);
+    return { pledge_id: pledgeId, pledged_cents: amount, tip_cents: input.tip, fund_balance_cents: fundBalance() };
+  }));
+
   router.get('/me/pledges', requireAuth('donor'), wrap((req) => {
     const rows = db.prepare(`
-      SELECT p.id, p.amount_cents, p.message, p.anonymous, p.created_at,
+      SELECT p.id, p.amount_cents, p.message, p.anonymous, p.created_at, p.method,
              r.id AS request_id, r.title, r.status, r.category
-      FROM pledges p JOIN requests r ON r.id = p.request_id
+      FROM pledges p LEFT JOIN requests r ON r.id = p.request_id
       WHERE p.donor_id = ? ORDER BY p.id DESC
-    `).all(req.user.id);
-    const total = rows.reduce((sum, p) => sum + p.amount_cents, 0);
-    return { pledges: rows.map((p) => ({ ...p, anonymous: !!p.anonymous })), total_cents: total };
+    `).all(req.user.id).map((p) => ({
+      ...p,
+      anonymous: !!p.anonymous,
+      title: p.request_id ? p.title : 'Fondo generale della Fondazione',
+      receipt_number: receiptNumber(p),
+    }));
+    const byYear = {};
+    for (const p of rows) byYear[p.created_at.slice(0, 4)] = (byYear[p.created_at.slice(0, 4)] || 0) + p.amount_cents;
+    const tips = db.prepare('SELECT COALESCE(SUM(amount_cents), 0) AS t FROM tips WHERE user_id = ?').get(req.user.id).t;
+    return {
+      pledges: rows,
+      total_cents: rows.reduce((sum, p) => sum + p.amount_cents, 0),
+      by_year: Object.entries(byYear).map(([year, cents]) => ({ year, total_cents: cents })).sort((a, b) => b.year - a.year),
+      tips_cents: tips,
+    };
+  }));
+
+  router.get('/me/receipts/:id', requireAuth('donor', 'admin'), wrap((req) => {
+    const p = getPledge.get(Number(req.params.id));
+    if (!p || (req.user.role !== 'admin' && p.donor_id !== req.user.id)) throw new HttpError(404, 'Ricevuta non trovata.');
+    const reqRow = p.request_id ? db.prepare('SELECT id, title, category FROM requests WHERE id = ?').get(p.request_id) : null;
+    return {
+      receipt: {
+        id: p.id,
+        number: receiptNumber(p),
+        date: p.created_at,
+        amount_cents: p.amount_cents,
+        method: p.method,
+        method_label: METHODS[p.method],
+        donor_name: p.donor_name,
+        donor_tax_code: p.donor_tax_code,
+        purpose: reqRow
+          ? `Sostegno a persona in difficoltà economica (${CATEGORIES[reqRow.category].toLowerCase()}), richiesta n. ${reqRow.id}`
+          : 'Fondo generale per il sostegno a persone in difficoltà economica',
+        request_id: reqRow?.id ?? null,
+      },
+      foundation,
+    };
   }));
 
   // ---------- admin ----------
+
+  router.get('/admin/summary', requireAuth('admin'), wrap(() => {
+    const t = db.prepare('SELECT COALESCE(SUM(amount_cents), 0) AS cents, COUNT(*) AS n FROM tips').get();
+    const pending = db.prepare("SELECT COUNT(*) AS n FROM requests WHERE status = 'pending_review'").get().n;
+    const toPay = db.prepare("SELECT COUNT(*) AS n FROM requests WHERE status = 'funded'").get().n;
+    return { tips_cents: t.cents, tips_count: t.n, fund_balance_cents: fundBalance(), pending_review: pending, to_pay: toPay };
+  }));
 
   router.get('/admin/requests', requireAuth('admin'), wrap((req) => {
     const status = req.query.status || 'pending_review';
@@ -402,6 +568,21 @@ function createApp({ db, uploadDir, secureCookies = false }) {
     if (!valid.includes(status)) throw new HttpError(400, 'Stato non valido.');
     const rows = db.prepare(`${baseSelect} WHERE r.status = ? ORDER BY r.id ASC`).all(status);
     return { requests: rows.map((r) => present(r, req.user)) };
+  }));
+
+  router.post('/admin/requests/:id/allocate-fund', requireAuth('admin'), wrap((req) => {
+    const out = transaction(db, () => {
+      const row = loadRequest(req.params.id, req.user);
+      if (row.status !== 'open') throw new HttpError(409, 'Si possono coprire con il fondo solo le richieste aperte.');
+      const balance = fundBalance();
+      if (balance <= 0) throw new HttpError(409, 'Il Fondo generale è vuoto.');
+      const remaining = row.amount_cents - row.raised_cents;
+      const amount = Math.min(remaining, balance);
+      db.prepare('INSERT INTO fund_allocations (request_id, amount_cents, created_by) VALUES (?, ?, ?)').run(row.id, amount, req.user.id);
+      if (amount === remaining) db.prepare("UPDATE requests SET status = 'funded' WHERE id = ?").run(row.id);
+      return { amount, id: row.id };
+    });
+    return { allocated_cents: out.amount, fund_balance_cents: fundBalance(), request: present(getRequestRow.get(out.id), req.user) };
   }));
 
   function transition(from, to, extra = '') {
@@ -442,4 +623,4 @@ function createApp({ db, uploadDir, secureCookies = false }) {
   return app;
 }
 
-module.exports = { createApp, parseEuros, normalizeIban, CATEGORIES };
+module.exports = { createApp, parseEuros, normalizeIban, normalizeTaxCode, CATEGORIES };

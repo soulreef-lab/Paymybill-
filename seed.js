@@ -18,14 +18,14 @@ if (db.prepare('SELECT COUNT(*) AS n FROM users').get().n > 0) {
 
 const PASSWORD = 'password123';
 const pw = hashPassword(PASSWORD);
-const addUser = db.prepare('INSERT INTO users (name, email, password_hash, role, bio) VALUES (?, ?, ?, ?, ?)');
+const addUser = db.prepare('INSERT INTO users (name, email, password_hash, role, bio, tax_code) VALUES (?, ?, ?, ?, ?, ?)');
 const id = (r) => Number(r.lastInsertRowid);
 
-const admin = id(addUser.run('Verificatore PayMyBill', 'admin@paymybill.local', pw, 'admin', ''));
-const giulia = id(addUser.run('Giulia R.', 'giulia@example.com', pw, 'requester', 'Mamma di due bambini, lavoro part-time.'));
-const marco = id(addUser.run('Marco T.', 'marco@example.com', pw, 'requester', 'Ho perso il lavoro a marzo.'));
-const ricco = id(addUser.run('Leonardo De Paperis', 'leonardo@example.com', pw, 'donor', 'Ho avuto fortuna. Ora tocca restituire.'));
-const filantropa = id(addUser.run('Fondazione Aurora', 'aurora@example.com', pw, 'donor', 'Aiutiamo le famiglie a restare a galla.'));
+const admin = id(addUser.run('Verificatore PayMyBill', 'admin@paymybill.local', pw, 'admin', '', ''));
+const giulia = id(addUser.run('Giulia R.', 'giulia@example.com', pw, 'requester', 'Mamma di due bambini, lavoro part-time.', ''));
+const marco = id(addUser.run('Marco T.', 'marco@example.com', pw, 'requester', 'Ho perso il lavoro a marzo.', ''));
+const ricco = id(addUser.run('Leonardo De Paperis', 'leonardo@example.com', pw, 'donor', 'Ho avuto fortuna. Ora tocca restituire.', 'DPRLRD70A01F205X'));
+const filantropa = id(addUser.run('Fondazione Aurora', 'aurora@example.com', pw, 'donor', 'Aiutiamo le famiglie a restare a galla.', '12345678901'));
 
 // Un piccolo PDF segnaposto come documento.
 const pdf = '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj 3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 144]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n';
@@ -61,9 +61,14 @@ const r5 = req(giulia, 'Bolletta della luce di dicembre', 'bolletta',
 req(marco, 'Multa per la revisione scaduta', 'multa',
   'Non avevo i soldi per la revisione e ho preso la multa.', 173, 'Comune di Milano', day(40), 'pending_review');
 
-const addPledge = db.prepare('INSERT INTO pledges (request_id, donor_id, amount_cents, message, anonymous) VALUES (?, ?, ?, ?, ?)');
-addPledge.run(r1, filantropa, 15000, 'Coraggio, Giulia!', 0);
-addPledge.run(r5, ricco, 14290, 'Pagata tutta. Buone feste.', 0);
+const addPledge = db.prepare(`
+  INSERT INTO pledges (request_id, donor_id, amount_cents, method, message, anonymous, no_relation, donor_name, donor_tax_code)
+  VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)
+`);
+addPledge.run(r1, filantropa, 15000, 'transfer', 'Coraggio, Giulia!', 1, 'Fondazione Aurora', '12345678901');
+const p2 = addPledge.run(r5, ricco, 14290, 'card', 'Pagata tutta. Buone feste.', 1, 'Leonardo De Paperis', 'DPRLRD70A01F205X');
+addPledge.run(null, ricco, 50000, 'transfer', 'Per chi ne ha più bisogno.', 0, 'Leonardo De Paperis', 'DPRLRD70A01F205X');
+db.prepare('INSERT INTO tips (user_id, pledge_id, amount_cents) VALUES (?, ?, ?)').run(ricco, p2.lastInsertRowid, 1500);
 db.prepare("UPDATE requests SET paid_at = datetime('now') WHERE id = ?").run(r5);
 
 console.log('Dati demo creati. Password per tutti gli account:', PASSWORD);

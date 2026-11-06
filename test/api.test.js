@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { openDatabase } = require('../src/db');
-const { createApp, parseEuros, normalizeIban } = require('../src/app');
+const { createApp, parseEuros, normalizeIban, normalizeTaxCode } = require('../src/app');
 const { hashPassword } = require('../src/auth');
 
 const IBAN = 'IT60X0542811101000000123456';
@@ -78,6 +78,10 @@ test('parseEuros and normalizeIban', () => {
   assert.equal(parseEuros('abc'), null);
   assert.equal(normalizeIban('it60 x054 2811 1010 0000 0123 456'), IBAN);
   assert.equal(normalizeIban('IT61X0542811101000000123456'), null);
+  assert.equal(normalizeTaxCode('rssmra80a01h501u'), 'RSSMRA80A01H501U');
+  assert.equal(normalizeTaxCode('12345678901'), '12345678901');
+  assert.equal(normalizeTaxCode(''), '');
+  assert.equal(normalizeTaxCode('ABC'), null);
 });
 
 test('full flow: request → review → donations → paid', async () => {
@@ -117,7 +121,7 @@ test('full flow: request → review → donations → paid', async () => {
   // Not visible publicly until approved.
   r = await anon(`/requests/${id}`);
   assert.equal(r.status, 404);
-  r = await ricco(`/requests/${id}/pledges`, { method: 'POST', body: { amount: '10' } });
+  r = await ricco(`/requests/${id}/pledges`, { method: 'POST', body: { amount: '10', no_relation: true } });
   assert.equal(r.status, 404);
 
   r = await admin('/auth/login', { method: 'POST', body: { email: 'admin@test.it', password: 'adminpass1' } });
@@ -141,22 +145,40 @@ test('full flow: request → review → donations → paid', async () => {
   assert.equal(r.data.requests.length, 1);
 
   // Partial donation, then overshoot rejected, then cover the rest.
-  r = await altro(`/requests/${id}/pledges`, { method: 'POST', body: { amount: '20,50', message: 'Forza!', anonymous: true } });
+  // The no-relation declaration is mandatory for a specific request.
+  r = await altro(`/requests/${id}/pledges`, { method: 'POST', body: { amount: '20,50' } });
+  assert.equal(r.status, 400);
+  r = await altro(`/requests/${id}/pledges`, { method: 'POST', body: { amount: '20,50', message: 'Forza!', anonymous: true, no_relation: true, method: 'transfer' } });
   assert.equal(r.status, 201);
   assert.equal(r.data.request.raised_cents, 2050);
-  r = await ricco(`/requests/${id}/pledges`, { method: 'POST', body: { amount: '1000' } });
+  r = await ricco(`/requests/${id}/pledges`, { method: 'POST', body: { amount: '1000', no_relation: true } });
   assert.equal(r.status, 400);
-  r = await giulia(`/requests/${id}/pledges`, { method: 'POST', body: { amount: '1' } });
+  r = await giulia(`/requests/${id}/pledges`, { method: 'POST', body: { amount: '1', no_relation: true } });
   assert.equal(r.status, 403);
-  r = await ricco(`/requests/${id}/pledges`, { method: 'POST', body: { cover_all: true } });
+  r = await ricco('/me', { method: 'PATCH', body: { tax_code: 'nope' } });
+  assert.equal(r.status, 400);
+  r = await ricco('/me', { method: 'PATCH', body: { tax_code: 'rssmra80a01h501u' } });
+  assert.equal(r.data.user.tax_code, 'RSSMRA80A01H501U');
+  r = await ricco(`/requests/${id}/pledges`, { method: 'POST', body: { cover_all: true, no_relation: true, tip: '5' } });
   assert.equal(r.status, 201);
+  assert.equal(r.data.tip_cents, 500);
+  const receiptId = r.data.pledge_id;
   assert.equal(r.data.pledged_cents, 10000);
   assert.equal(r.data.fully_funded, true);
   assert.equal(r.data.request.status, 'funded');
 
   // Closed to further pledges.
-  r = await altro(`/requests/${id}/pledges`, { method: 'POST', body: { amount: '1' } });
+  r = await altro(`/requests/${id}/pledges`, { method: 'POST', body: { amount: '1', no_relation: true } });
   assert.equal(r.status, 409);
+
+  // Receipt: only the donor (or a verifier) can read it; the amount excludes the tip.
+  r = await ricco(`/me/receipts/${receiptId}`);
+  assert.equal(r.status, 200);
+  assert.equal(r.data.receipt.amount_cents, 10000);
+  assert.equal(r.data.receipt.donor_tax_code, 'RSSMRA80A01H501U');
+  assert.equal(r.data.foundation.sample, true);
+  r = await altro(`/me/receipts/${receiptId}`);
+  assert.equal(r.status, 404);
 
   // Anonymous donor name hidden publicly.
   r = await anon(`/requests/${id}`);
@@ -170,13 +192,15 @@ test('full flow: request → review → donations → paid', async () => {
   assert.equal(r.data.request.status, 'paid');
 
   r = await anon('/stats');
-  assert.deepEqual(r.data, { donated_cents: 12050, bills_paid: 1, bills_open: 0, donors: 2 });
+  assert.deepEqual(r.data, { donated_cents: 12050, bills_paid: 1, bills_open: 0, donors: 2, fund_balance_cents: 0 });
 
   r = await anon('/leaderboard');
   assert.deepEqual(r.data.donors.map((d) => d.name), ['Mr Ricco']);
 
   r = await ricco('/me/pledges');
   assert.equal(r.data.total_cents, 10000);
+  assert.equal(r.data.tips_cents, 500);
+  assert.equal(r.data.by_year.length, 1);
   r = await giulia('/me/requests');
   assert.equal(r.data.requests[0].status, 'paid');
 });
@@ -211,4 +235,53 @@ test('login errors and logout', async () => {
   r = await c('/auth/logout', { method: 'POST' });
   r = await c('/me');
   assert.equal(r.data.user, null);
+});
+
+test('general fund: donate, allocate to a request, tips', async () => {
+  const donor = client();
+  const req = client();
+  const admin = client();
+  const guest = client();
+  await donor('/auth/register', { method: 'POST', body: { name: 'Fondo Fan', email: 'f@test.it', password: 'password1', role: 'donor', tax_code: '12345678901' } });
+  await req('/auth/register', { method: 'POST', body: { name: 'Anna', email: 'anna@test.it', password: 'password1', role: 'requester' } });
+  await admin('/auth/login', { method: 'POST', body: { email: 'admin@test.it', password: 'adminpass1' } });
+
+  let r = await donor('/fund/donations', { method: 'POST', body: { amount: '50', method: 'transfer', tip: '2,50' } });
+  assert.equal(r.status, 201);
+  assert.equal(r.data.fund_balance_cents, 5000);
+  r = await donor(`/me/receipts/${r.data.pledge_id}`);
+  assert.match(r.data.receipt.purpose, /Fondo generale/);
+  assert.equal(r.data.receipt.donor_tax_code, '12345678901');
+
+  r = await req('/requests', { method: 'POST', form: billForm({ amount: '80', isee: '7.500' }) });
+  assert.equal(r.status, 400); // ISEE must be a number like 7500 or 7500,00
+  r = await req('/requests', { method: 'POST', form: billForm({ amount: '80', isee: '7500' }) });
+  const id = r.data.request.id;
+  assert.equal(r.data.request.isee, '7500.00');
+
+  r = await admin(`/admin/requests/${id}/allocate-fund`, { method: 'POST' });
+  assert.equal(r.status, 409); // not open yet
+  await admin(`/admin/requests/${id}/approve`, { method: 'POST' });
+  r = await guest(`/requests/${id}`);
+  assert.equal(r.data.request.isee, undefined);
+  r = await donor(`/admin/requests/${id}/allocate-fund`, { method: 'POST' });
+  assert.equal(r.status, 403);
+  r = await admin(`/admin/requests/${id}/allocate-fund`, { method: 'POST' });
+  assert.equal(r.data.allocated_cents, 5000);
+  assert.equal(r.data.fund_balance_cents, 0);
+  assert.equal(r.data.request.raised_cents, 5000);
+  assert.equal(r.data.request.status, 'open');
+  r = await admin(`/admin/requests/${id}/allocate-fund`, { method: 'POST' });
+  assert.equal(r.status, 409); // fund empty
+
+  r = await guest('/fund');
+  assert.equal(r.data.allocated_cents, 5000);
+  assert.equal(r.data.allocations[0].request_id, id);
+
+  r = await guest('/tips', { method: 'POST', body: { amount: '3' } });
+  assert.equal(r.status, 201);
+  r = await guest('/tips', { method: 'POST', body: { amount: '0' } });
+  assert.equal(r.status, 400);
+  r = await admin('/admin/summary');
+  assert.equal(r.data.tips_cents, 500 + 250 + 300); // includes the 5 € tip from the first flow test
 });
